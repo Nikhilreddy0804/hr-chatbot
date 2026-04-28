@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     DEBUG: bool = False
 
     # LLM
-    MODEL_NAME: str = "meta-llama/Llama-3.2-3B-Instruct"
+    MODEL_NAME: str = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     FINETUNED_MODEL_PATH: str = "./training/output/hr-llama"
     USE_FINETUNED: bool = False
     MAX_NEW_TOKENS: int = 512

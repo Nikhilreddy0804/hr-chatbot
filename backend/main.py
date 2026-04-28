@@ -18,9 +18,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting HR Chatbot backend...")
-    # Pre-load the LLM on startup so first request isn't slow
-    llm_engine.load()
-    logger.info("Backend ready.")
+    logger.info("Backend ready. Model will load on first chat request.")
     yield
     logger.info("Shutting down.")
 

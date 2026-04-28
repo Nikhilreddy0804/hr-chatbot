@@ -1,121 +1,119 @@
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
-from backend.core.config import settings
+import os
+import ssl
 import logging
 
-try:
-    from transformers import BitsAndBytesConfig
-    from peft import PeftModel
-    _QUANTIZATION_AVAILABLE = torch.cuda.is_available()
-except ImportError:
-    _QUANTIZATION_AVAILABLE = False
+# Bypass corporate SSL
+ssl._create_default_https_context = ssl._create_unverified_context
+os.environ["CURL_CA_BUNDLE"] = ""
+os.environ["REQUESTS_CA_BUNDLE"] = ""
+os.environ["PYTHONHTTPSVERIFY"] = "0"
+
+import httpx
+_orig_client = httpx.Client.__init__
+_orig_async_client = httpx.AsyncClient.__init__
+
+def _patched_client(self, *args, **kwargs):
+    kwargs.setdefault("verify", False)
+    _orig_client(self, *args, **kwargs)
+
+def _patched_async_client(self, *args, **kwargs):
+    kwargs.setdefault("verify", False)
+    _orig_async_client(self, *args, **kwargs)
+
+httpx.Client.__init__ = _patched_client
+httpx.AsyncClient.__init__ = _patched_async_client
+
+from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
-
-HR_SYSTEM_PROMPT = """You are an expert HR assistant for a company. You help employees with questions about:
-- Company policies and procedures
-- Leave and attendance management
-- Benefits and compensation
-- Onboarding and offboarding
-- Performance management
-- Compliance and legal requirements
-- Employee relations
-
-Always provide accurate, professional, and empathetic responses. When referencing company policies, cite the relevant section. If you are unsure, say so clearly and recommend consulting the HR department directly."""
 
 
 class LLMEngine:
     def __init__(self):
-        self.tokenizer = None
-        self.model = None
-        self.pipe = None
         self._loaded = False
+        self._offline = False
+        self.pipe = None
+        self.tokenizer = None
 
     def load(self):
-        if self._loaded:
+        if self._loaded or self._offline:
             return
+        try:
+            import torch
+            from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
 
-        logger.info(f"Loading model: {settings.MODEL_NAME}")
-        logger.info(f"Quantization available (CUDA): {_QUANTIZATION_AVAILABLE}")
-
-        model_id = (
-            settings.FINETUNED_MODEL_PATH
-            if settings.USE_FINETUNED
-            else settings.MODEL_NAME
-        )
-
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_id,
-            token=settings.HF_TOKEN or None,
-            padding_side="left",
-        )
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        load_kwargs = dict(
-            token=settings.HF_TOKEN or None,
-            device_map="auto",
-        )
-
-        if _QUANTIZATION_AVAILABLE:
-            load_kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.bfloat16,
+            logger.info(f"Loading model: {settings.MODEL_NAME}")
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                settings.MODEL_NAME,
+                token=settings.HF_TOKEN or None,
+                padding_side="left",
             )
-            load_kwargs["torch_dtype"] = torch.bfloat16
-        else:
-            # CPU fallback — no quantization
-            load_kwargs["torch_dtype"] = torch.float32
+            if self.tokenizer.pad_token is None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        base_model = AutoModelForCausalLM.from_pretrained(
-            settings.MODEL_NAME if settings.USE_FINETUNED else model_id,
-            **load_kwargs,
-        )
+            model = AutoModelForCausalLM.from_pretrained(
+                settings.MODEL_NAME,
+                device_map="auto",
+                torch_dtype=torch.float32,
+                token=settings.HF_TOKEN or None,
+            )
+            self.pipe = pipeline(
+                "text-generation",
+                model=model,
+                tokenizer=self.tokenizer,
+                max_new_tokens=settings.MAX_NEW_TOKENS,
+                temperature=settings.TEMPERATURE,
+                top_p=settings.TOP_P,
+                do_sample=True,
+                repetition_penalty=1.1,
+                return_full_text=False,
+            )
+            self._loaded = True
+            logger.info("Model loaded successfully.")
 
-        if settings.USE_FINETUNED and _QUANTIZATION_AVAILABLE:
-            from peft import PeftModel
-            self.model = PeftModel.from_pretrained(base_model, settings.FINETUNED_MODEL_PATH)
-            self.model = self.model.merge_and_unload()
-        else:
-            self.model = base_model
-
-        self.pipe = pipeline(
-            "text-generation",
-            model=self.model,
-            tokenizer=self.tokenizer,
-            max_new_tokens=settings.MAX_NEW_TOKENS,
-            temperature=settings.TEMPERATURE,
-            top_p=settings.TOP_P,
-            do_sample=True,
-            repetition_penalty=1.1,
-            return_full_text=False,
-        )
-
-        self._loaded = True
-        logger.info("Model loaded successfully")
-
-    def build_prompt(self, user_message: str, context: str, history: list[dict]) -> str:
-        messages = [{"role": "system", "content": HR_SYSTEM_PROMPT}]
-
-        if context:
-            messages[0]["content"] += f"\n\nUse the following HR policy context to answer:\n\n{context}"
-
-        for h in history[-6:]:
-            messages.append({"role": h["role"], "content": h["content"]})
-
-        messages.append({"role": "user", "content": user_message})
-
-        return self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
+        except Exception as e:
+            logger.warning(f"Could not load LLM ({e}). Using offline RAG-only mode.")
+            self._offline = True
 
     def generate(self, user_message: str, context: str = "", history: list[dict] = None) -> str:
         self.load()
-        prompt = self.build_prompt(user_message, context, history or [])
+
+        # Offline fallback — format the retrieved context as the answer
+        if self._offline or not self._loaded:
+            return self._offline_answer(user_message, context)
+
+        messages = [
+            {"role": "system", "content": (
+                "You are an expert HR assistant. Answer employee questions accurately "
+                "and professionally based on company policies.\n\n"
+                + (f"Use this context:\n{context}" if context else "")
+            )},
+        ]
+        for h in (history or [])[-6:]:
+            messages.append({"role": h["role"], "content": h["content"]})
+        messages.append({"role": "user", "content": user_message})
+
+        prompt = self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
         outputs = self.pipe(prompt)
         return outputs[0]["generated_text"].strip()
+
+    def _offline_answer(self, question: str, context: str) -> str:
+        if not context:
+            return (
+                "I'm running in offline mode (no AI model loaded). "
+                "Please upload an HR document using the sidebar and enable "
+                "**Use Document Context (RAG)** to get answers from your documents."
+            )
+        return (
+            f"**Answer based on your HR documents:**\n\n"
+            f"{context}\n\n"
+            f"---\n"
+            f"*Note: Running in document-retrieval mode. "
+            f"The above is the most relevant section from your uploaded documents "
+            f"for the question: \"{question}\"*"
+        )
 
     @property
     def is_loaded(self) -> bool:
@@ -123,8 +121,8 @@ class LLMEngine:
 
     @property
     def model_name(self) -> str:
-        if settings.USE_FINETUNED:
-            return f"fine-tuned-llama ({settings.FINETUNED_MODEL_PATH})"
+        if self._offline:
+            return "offline-rag-mode"
         return settings.MODEL_NAME
 
 

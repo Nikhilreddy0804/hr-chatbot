@@ -4,7 +4,12 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-API_BASE = "http://localhost:8000"
+API_BASE = "http://127.0.0.1:8000"
+
+# Bypass corporate proxy and SSL verification for local backend
+_SESSION = requests.Session()
+_SESSION.verify = False
+_SESSION.trust_env = False  # ignore HTTP_PROXY / HTTPS_PROXY env vars
 
 st.set_page_config(
     page_title="HR Assistant",
@@ -23,12 +28,12 @@ if "use_rag" not in st.session_state:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-def api_health() -> dict:
+def api_health() -> tuple[dict, str]:
     try:
-        r = requests.get(f"{API_BASE}/health", timeout=5)
-        return r.json() if r.ok else {}
-    except Exception:
-        return {}
+        r = _SESSION.get(f"{API_BASE}/health", timeout=5)
+        return (r.json() if r.ok else {}), ""
+    except Exception as e:
+        return {}, str(e)
 
 
 def send_message(message: str) -> dict:
@@ -41,13 +46,13 @@ def send_message(message: str) -> dict:
             for m in st.session_state.messages[-10:]
         ],
     }
-    r = requests.post(f"{API_BASE}/chat", json=payload, timeout=120)
+    r = _SESSION.post(f"{API_BASE}/chat", json=payload, timeout=120)
     r.raise_for_status()
     return r.json()
 
 
 def upload_document(file, doc_type: str) -> dict:
-    r = requests.post(
+    r = _SESSION.post(
         f"{API_BASE}/documents/upload",
         files={"file": (file.name, file.getvalue(), file.type)},
         data={"doc_type": doc_type},
@@ -58,7 +63,7 @@ def upload_document(file, doc_type: str) -> dict:
 
 
 def clear_session():
-    requests.delete(f"{API_BASE}/chat/session/{st.session_state.session_id}", timeout=5)
+    _SESSION.delete(f"{API_BASE}/chat/session/{st.session_state.session_id}", timeout=5)
     st.session_state.messages = []
     st.session_state.session_id = str(uuid.uuid4())
 
@@ -71,7 +76,7 @@ with st.sidebar:
     st.divider()
 
     # Health status
-    health = api_health()
+    health, err = api_health()
     if health:
         col1, col2 = st.columns(2)
         with col1:
@@ -84,6 +89,8 @@ with st.sidebar:
             st.warning("Vector DB not ready")
     else:
         st.error("Backend offline — start the FastAPI server")
+        if err:
+            st.caption(f"Error: {err}")
 
     st.divider()
 

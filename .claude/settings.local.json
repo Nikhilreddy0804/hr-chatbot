@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(venv/Scripts/pip install *)",
+      "Bash(venv/Scripts/python -c \"import torch; print\\('torch:', torch.__version__\\)\")",
+      "Bash(venv/Scripts/python -c \"from langchain_text_splitters import RecursiveCharacterTextSplitter; print\\('OK'\\)\")",
+      "Bash(venv/Scripts/python -c ' *)",
+      "Bash(venv/Scripts/uvicorn backend.main:app --reload --port 8000)"
+    ]
+  }
+}
