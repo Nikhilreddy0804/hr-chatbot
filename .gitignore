@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# Environment
+.env
+
+# Model artifacts
+training/output/
+*.bin
+*.safetensors
+*.pt
+
+# Vector DB
+chroma_db/
+
+# Evaluation results
+evaluation/results/
+
+# Misc
+.DS_Store
+*.log
